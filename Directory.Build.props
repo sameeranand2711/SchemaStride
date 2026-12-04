@@ -7,12 +7,18 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);1591</NoWarn>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <PackageVersion>1.0.0-rc.1</PackageVersion>
+    <PackageVersion>1.0.0-rc.2</PackageVersion>
     <Authors>Sameer Anand</Authors>
     <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/sameeranand2711/SchemaStride</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/sameeranand2711/SchemaStride</PackageProjectUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageTags>database;migrations;postgresql;schema</PackageTags>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
 </Project>

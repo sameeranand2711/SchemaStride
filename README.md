@@ -6,7 +6,7 @@ SchemaStride is a .NET 10 library for registering migrations owned by applicatio
 
 The central boundary is: **SchemaStride owns the migration process; consuming modules own their migration definitions and database structures.**
 
-> **Release status:** `1.0.0-rc.1` is an initial implementation, not a claim that every V1.0 assignment capability is present. Current support and deferred operations are listed below. Do not use the release candidate as a substitute for an operational recovery or baselining procedure.
+> **Release status:** `1.0.0-rc.2` is an initial implementation, not a claim that every V1.0 assignment capability is present. Current support and deferred operations are listed below. Do not use the release candidate as a substitute for an operational recovery or baselining procedure.
 
 ## Introduction
 
@@ -24,7 +24,7 @@ It targets `net10.0` and currently includes the PostgreSQL provider. It is not a
 | `SchemaStride.DependencyInjection` | Standard DI and explicit startup migration integration. | Using `IServiceCollection`. |
 | `SchemaStride` | Dependency-only convenience package for Core, PostgreSql, and DependencyInjection. | Standard PostgreSQL application use. |
 
-No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this initial release uses `1.0.0-rc.1` for all five runtime packages.
+No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.2` for all five runtime packages.
 
 ## Getting started
 
@@ -33,13 +33,13 @@ Prerequisites: .NET 10 SDK and PostgreSQL 15 or later. For a local-only feed, bu
 Install the aggregate package and PostgreSQL provider:
 
 ```powershell
-dotnet add package SchemaStride --version 1.0.0-rc.1
+dotnet add package SchemaStride --version 1.0.0-rc.2
 ```
 
 The aggregate package already brings in PostgreSQL and DI integration. Configure a local feed:
 
 ```powershell
-$feed = (Resolve-Path ..\packages\1.0.0-rc.1).Path
+$feed = (Resolve-Path ..\packages\1.0.0-rc.2).Path
 dotnet nuget add source $feed --name SchemaStrideLocal
 ```
 
@@ -280,7 +280,7 @@ $env:SCHEMASTRIDE_TEST_POSTGRES = "Host=localhost;Port=5435;Database=schemastrid
 dotnet test tests\SchemaStride.IntegrationTests -c Release
 ```
 
-Create local packages with `dotnet pack` for the five projects and the sample module projects. Initial package version is `1.0.0-rc.1`; never overwrite an issued version. No license or repository URL is asserted by these packages; establish licensing and repository provenance before public release.
+Create local packages with `dotnet pack` for the five projects and the sample module projects. Version `1.0.0-rc.1` was issued before repository/license metadata was supplied and remains immutable. Updated packages use `1.0.0-rc.2`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
 
 ### Current support and deferred capabilities
 
