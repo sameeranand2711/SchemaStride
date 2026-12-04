@@ -6,13 +6,13 @@ SchemaStride is a .NET 10 library for registering migrations owned by applicatio
 
 The central boundary is: **SchemaStride owns the migration process; consuming modules own their migration definitions and database structures.**
 
-> **Release status:** `1.0.0-rc.3` is an initial implementation, not a claim that every V1.0 assignment capability is present. Current support and deferred operations are listed below. Do not use the release candidate as a substitute for an operational recovery or baselining procedure.
+> **Release status:** `1.0.0-rc.4` adds explicit audited recovery decisions and truthful readiness reporting. It remains a release candidate; evaluate the recovery procedure against your operational controls before unattended production use.
 
 ## Introduction
 
 SchemaStride currently supports independently registered modules, immutable SQL/programmatic definitions, deterministic dependency ordering, SHA-256 integrity checks, read-only previews, per-migration PostgreSQL transactions, nontransactional migrations, durable attempt/applied history, and PostgreSQL advisory locking.
 
-It targets `net10.0` and currently includes the PostgreSQL provider. It is not an ORM, schema-diff generator, SQL sandbox, backup system, distributed transaction coordinator, or database provisioning tool. Downgrades, automatic rollback, recovery authorization, baselining, separate history stores, target-version constraints, and cross-database dependencies are not implemented in this release.
+It targets `net10.0` and currently includes the PostgreSQL provider. It is not an ORM, schema-diff generator, SQL sandbox, backup system, distributed transaction coordinator, or database provisioning tool. Downgrades, automatic rollback, baselining, separate history stores, target-version constraints, and cross-database dependencies are not implemented in this release.
 
 ## Package architecture
 
@@ -24,7 +24,7 @@ It targets `net10.0` and currently includes the PostgreSQL provider. It is not a
 | `SchemaStride.DependencyInjection` | Standard DI and explicit startup migration integration. | Using `IServiceCollection`. |
 | `SchemaStride` | Dependency-only convenience package for Core, PostgreSql, and DependencyInjection. | Standard PostgreSQL application use. |
 
-No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.3` for all five runtime packages.
+No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.4` for all five runtime packages.
 
 ## Getting started
 
@@ -33,13 +33,13 @@ Prerequisites: .NET 10 SDK and PostgreSQL 15 or later. For a local-only feed, bu
 Install the aggregate package and PostgreSQL provider:
 
 ```powershell
-dotnet add package SchemaStride --version 1.0.0-rc.3
+dotnet add package SchemaStride --version 1.0.0-rc.4
 ```
 
 The aggregate package already brings in PostgreSQL and DI integration. Configure a local feed:
 
 ```powershell
-$feed = (Resolve-Path ..\packages\1.0.0-rc.3).Path
+$feed = (Resolve-Path ..\packages\1.0.0-rc.4).Path
 dotnet nuget add source $feed --name SchemaStrideLocal
 ```
 
@@ -156,33 +156,52 @@ Build a migration library as a NuGet package using its ordinary class-library pr
 
 ## Planning and execution
 
-Planning validates all registered definitions, provider requirements, dependencies, current checksums, and graph cycles. The topological sort uses ordinal module ID, integer version, then ordinal migration ID to order simultaneously eligible migrations. Intra-module version ordering is automatic. Missing dependencies and incompatible provider capabilities make a plan non-executable.
+Planning validates all registered definitions, provider requirements, dependencies, current checksums, graph cycles, and unresolved execution attempts. `MigrationPlan.CanExecute` and `MigrationStatus.CanExecute` are false when validation errors or recovery blockers exist. Each blocker includes the migration identity, attempt ID, outcome, execution mode, failure phase, SQLSTATE when available, and safe diagnostic. The topological sort uses ordinal module ID, integer version, then ordinal migration ID to order simultaneously eligible migrations. Intra-module version ordering is automatic.
 
-The preview is advisory and does not reserve database state. A later execution re-reads history under the database lock and creates a new plan. The currently exposed API plans all pending migrations; target-version selection, dependency-excluded target constraints, and downgrade execution are not available.
+The preview is advisory and does not reserve database state. A later execution re-reads history and attempts under the database lock and creates a new plan. The currently exposed API plans all pending migrations; target-version selection, dependency-excluded target constraints, and downgrade execution are not available.
 
 ## History and integrity
 
 The default PostgreSQL schema is `schemastride`, containing:
 
 - `applied_migrations`: authoritative applied identity, version, description, SHA-256, package metadata, UTC timestamp, elapsed milliseconds, execution mode, method, and attempt ID.
-- `migration_attempts`: durable started/succeeded/failed/cancelled/recovery-required attempts, timestamps, duration, and a bounded diagnostic that does not include SQL text or parameter values.
-- `infrastructure_metadata`: current history layout version (`1`).
+- `migration_attempts`: durable started/succeeded/rolled-back/commit-uncertain/partial-effects attempts, timestamps, execution mode, failure phase, SQLSTATE, bounded diagnostic, and recovery status.
+- `administrative_operations`: append-only, transactionally persisted recovery decisions with attempt and migration identity, expected checksum, action, operator, justification, confirmation, and UTC timestamp.
+- `infrastructure_metadata`: current history layout version (`2`). Existing layout version 1 histories are upgraded under the migration lock; previews read version 1 without initializing or modifying it.
 
 An unregistered module's applied rows are left alone. If a registered module omits a previously applied migration, planning fails. A changed checksum or version stops the plan; checksums are not repaired automatically. History storage is currently shared in one configured schema; module-to-store ownership and separate stores are not implemented.
 
 ## Concurrency and transactions
 
-The PostgreSQL provider uses one stable library-owned advisory lock key across all SchemaStride targets. It holds the lock on the same connection used for migration SQL and history operations. Connection multiplexing is rejected for a connection string that enables it. Lock acquisition polls with cancellation and a configurable timeout.
+The PostgreSQL provider uses one stable library-owned advisory lock key across all SchemaStride targets. It holds the lock on the same connection used for migration SQL and history operations. Connection multiplexing is rejected for connection-string and factory-created Npgsql connections. The remaining lock deadline bounds both polling delays and each advisory-lock query; caller cancellation remains distinguishable from lock timeout.
 
-Each transactional migration gets its own transaction. The applied record and successful attempt outcome are written in that same transaction as the user migration. A failure is rolled back, recorded separately, and halts the batch. If commit acknowledgement is uncertain, SchemaStride does not blindly retry. A nontransactional migration has a durable `Started` attempt before execution, and its result is persisted afterward; a failure blocks subsequent execution until an operator examines the database.
+Each transactional migration gets its own transaction. The applied record and successful attempt outcome are written in that same transaction as the user migration. Failures are classified as confirmed rollback, uncertain commit, or recovery-required; nontransactional failures are recorded as partial effects. Every unresolved attempt halts the batch until an explicit recovery decision is audited.
 
 This lock coordinates cooperating SchemaStride PostgreSQL executors only. It does not prevent external tools from changing the database and does not guarantee compatibility during rolling deployments. `DbConnection` instances supplied to the provider factory are owned and disposed by SchemaStride and must be dedicated, session-affine connections.
 
 ## Failure recovery
 
-Automatic retry is disabled. A latest attempt without matching applied history blocks further migration execution. This release does not provide an administrative recovery command; an operator must inspect the database and attempt history and use a separately controlled procedure before considering another run. In particular, do not assume that a failed nontransactional SQL statement had no effect.
+Automatic retry is disabled. `PlanAsync` and `GetStatusAsync` expose unresolved attempts as readiness blockers; neither initializes the history schema. Successful decisions are queryable through `GetRecoveryOperationsAsync`. Recovery is an explicit application call, performed while holding the same database lock:
 
-Transactional failures are rolled back when rollback succeeds and the attempt is recorded as failed, but controlled retry authorization is not yet exposed. This is a known V1.0 release limitation, not an implicit retry guarantee.
+```csharp
+var status = await engine.GetStatusAsync(target, cancellationToken);
+var blocker = status.RecoveryBlockers.Single();
+var result = await engine.RecoverAsync(target, new MigrationRecoveryRequest(
+    blocker.Identity,
+    blocker.AttemptId,
+    MigrationChecksum.Compute(registeredMigration),
+    MigrationRecoveryAction.RetryAfterConfirmedRollback,
+    "deployment-operator",
+    "Verified the attempt outcome is RolledBack.",
+    true),
+    cancellationToken);
+if (!result.Succeeded)
+    throw new InvalidOperationException(result.Failure);
+```
+
+`RetryAfterConfirmedRollback` is accepted only for an attempt whose transaction rollback was recorded as confirmed. `AuthorizeRetryAfterAssessment` requires an operator to assess and correct uncertain or partial effects. `ConfirmExternallyApplied` records an `applied_migrations` row with method `Recovered`; use it only after independently verifying that the intended migration effects are complete and match the registered checksum. Every decision requires the exact latest attempt ID, expected checksum, operator, nonempty justification, and explicit confirmation. Original attempt outcomes remain intact; recovery state and audit entry are stored atomically, and external-effect claims are operator assertions rather than engine verification. Recovery is not baselining.
+
+Execution failures expose structured migration identity, attempt ID, phase, exception type, SQLSTATE where available, and a bounded safe diagnostic. The PostgreSQL provider reports server message text without SQL or parameter values. Applications may use `MigrationOptions.DiagnosticFormatter` to control the surfaced diagnostic; do not return secrets or query values from custom formatters.
 
 ## Database baselining
 
@@ -263,7 +282,7 @@ Supported sample commands are `modules`, `plan`, `status`, `history`, `attempts`
 - **Lock timeout:** confirm no other migration operation is active, increase `LockTimeout` deliberately, and inspect live PostgreSQL sessions.
 - **Connection failure:** check host, database, network, permissions, and ensure the supplied connection is not multiplexed or shared.
 - **Insufficient permissions:** the configured role needs schema/table creation and migration-object permissions.
-- **Transactional failure:** inspect the attempt outcome and application logs; the current release does not expose retry authorization.
+- **Transactional failure:** inspect `MigrationFailureInfo` and the attempt's phase/SQLSTATE. Use the rollback-specific retry action only when the latest attempt is engine-recorded as `RolledBack`.
 - **Nontransactional failure or unresolved attempt:** investigate partial database effects before any retry; the engine blocks execution.
 - **History layout/configuration:** use the configured shared history schema and do not modify its layout manually.
 - **Package upgrade:** preserve all previously issued migration definitions and verify local package feed versions.
@@ -280,10 +299,10 @@ $env:SCHEMASTRIDE_TEST_POSTGRES = "Host=localhost;Port=5435;Database=schemastrid
 dotnet test tests\SchemaStride.IntegrationTests -c Release
 ```
 
-Create local packages with `dotnet pack` for the five projects and the sample module projects. Versions `1.0.0-rc.1` and `1.0.0-rc.2` were issued previously and remain immutable. Review-corrected packages use `1.0.0-rc.3`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
+GitHub Actions runs the Release solution tests against a disposable PostgreSQL 17 service. Create local packages with `dotnet pack` for the five projects and the sample module projects. Versions `1.0.0-rc.1`, `1.0.0-rc.2`, and `1.0.0-rc.3` were issued previously and remain immutable. This release uses `1.0.0-rc.4`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
 
 ### Current support and deferred capabilities
 
-Implemented: registration snapshots, module/schema ownership metadata, direct/file/embedded SQL loading, programmatic migrations with explicit fingerprints, identity/version checks, deterministic dependency ordering, compatibility capability checks, SHA-256 integrity, previews, full-plan execution, shared PostgreSQL history, attempts, per-migration transactional execution, explicit nontransactional execution, advisory locking, basic DI, named target routing through a factory, status/history/attempt inspection, and the sample console app.
+Implemented: registration snapshots, module/schema ownership metadata, direct/file/embedded SQL loading, programmatic migrations with explicit fingerprints, identity/version checks, deterministic dependency ordering, compatibility capability checks, SHA-256 integrity, readiness-aware previews/status, full-plan execution, shared PostgreSQL history, structured failure diagnostics, explicit audited recovery decisions, per-migration transactional execution, explicit nontransactional execution, bounded advisory locking, basic DI, named target routing through a factory, history/attempt inspection, and the sample console app.
 
-Not implemented: target-version migration, separate history stores and remapping catalog, controlled administrative retries/recovery, baseline API, application-version history metadata, generic-host integration helper, automatic interrupted-attempt recovery, sample module package upgrade demonstration, independently implemented provider runtime verification, cross-database orchestration, downgrade/reverse migration, other production providers, schema drift detection, and provisioning. These are unsupported in this release and are not implied by the public package names.
+Not implemented: target-version migration, separate history stores and remapping catalog, baseline API, application-version history metadata, generic-host integration helper, automatic interrupted-attempt recovery, sample module package upgrade demonstration, independently implemented provider runtime verification, cross-database orchestration, downgrade/reverse migration, other production providers, schema drift detection, and provisioning. These are unsupported in this release and are not implied by the public package names.

@@ -30,6 +30,76 @@ public enum MigrationExecutionMode
     NonTransactional
 }
 
+public enum MigrationFailurePhase
+{
+    NonTransactionalExecution,
+    NonTransactionalHistory,
+    TransactionBegin,
+    MigrationExecution,
+    AppliedHistory,
+    Commit,
+    Rollback,
+    FailureHistory
+}
+
+public enum MigrationRecoveryAction
+{
+    RetryAfterConfirmedRollback,
+    AuthorizeRetryAfterAssessment,
+    ConfirmExternallyApplied
+}
+
+public sealed record MigrationRecoveryRequest(
+    MigrationIdentity Identity,
+    Guid AttemptId,
+    string ExpectedChecksum,
+    MigrationRecoveryAction Action,
+    string Operator,
+    string Justification,
+    bool Confirmed);
+
+public sealed record MigrationRecoveryRequirement(
+    MigrationIdentity Identity,
+    Guid AttemptId,
+    string Outcome,
+    MigrationExecutionMode ExecutionMode,
+    MigrationFailurePhase? FailurePhase,
+    string? SqlState,
+    string? Diagnostic);
+
+public sealed record MigrationRecoveryOperation(
+    Guid OperationId,
+    Guid AttemptId,
+    MigrationIdentity Identity,
+    MigrationRecoveryAction Action,
+    string ExpectedChecksum,
+    string Operator,
+    string Justification,
+    DateTimeOffset RecordedAtUtc);
+
+public sealed record MigrationFailureInfo(
+    MigrationIdentity Identity,
+    Guid AttemptId,
+    MigrationFailurePhase Phase,
+    string ExceptionType,
+    string? SqlState,
+    string Diagnostic);
+
+public sealed record MigrationFailureContext(
+    MigrationIdentity Identity,
+    Guid AttemptId,
+    MigrationFailurePhase Phase,
+    string ExceptionType,
+    string? SqlState,
+    string? ProviderMessage);
+
+public sealed record MigrationProviderFailureDetails(string? SqlState, string? Message);
+
+public interface IMigrationFailureDetailsProvider
+{
+    MigrationProviderFailureDetails GetFailureDetails(Exception exception);
+}
+
 public sealed class MigrationDefinition
 {
     public MigrationDefinition(
@@ -197,16 +267,20 @@ public sealed record MigrationExecutionAttempt(
     DateTimeOffset? CompletedAtUtc,
     string Outcome,
     string? Diagnostic,
-    MigrationExecutionMode ExecutionMode);
+    MigrationExecutionMode ExecutionMode,
+    string? RecoveryStatus = null,
+    MigrationFailurePhase? FailurePhase = null,
+    string? SqlState = null);
 
 public sealed record MigrationPlan(
     MigrationTarget Target,
     IReadOnlyList<MigrationModule> Modules,
     IReadOnlyList<MigrationDefinition> PendingMigrations,
     IReadOnlyList<AppliedMigration> AppliedMigrations,
-    IReadOnlyList<string> ValidationErrors)
+    IReadOnlyList<string> ValidationErrors,
+    IReadOnlyList<MigrationRecoveryRequirement> RecoveryBlockers)
 {
-    public bool CanExecute => ValidationErrors.Count == 0;
+    public bool CanExecute => ValidationErrors.Count == 0 && RecoveryBlockers.Count == 0;
 }
 
 public sealed record MigrationExecutionResult(
@@ -214,7 +288,8 @@ public sealed record MigrationExecutionResult(
     IReadOnlyList<MigrationIdentity> Applied,
     MigrationIdentity? FailedMigration,
     string? Failure,
-    bool RequiresRecovery)
+    bool RequiresRecovery,
+    MigrationFailureInfo? FailureInfo = null)
 {
     public bool Succeeded => FailedMigration is null && Failure is null;
 }
@@ -223,13 +298,19 @@ public sealed record MigrationStatus(
     MigrationTarget Target,
     IReadOnlyList<MigrationModule> RegisteredModules,
     IReadOnlyList<AppliedMigration> AppliedMigrations,
-    IReadOnlyList<MigrationIdentity> PendingMigrations);
+    IReadOnlyList<MigrationIdentity> PendingMigrations,
+    IReadOnlyList<string> ValidationErrors,
+    IReadOnlyList<MigrationRecoveryRequirement> RecoveryBlockers)
+{
+    public bool CanExecute => ValidationErrors.Count == 0 && RecoveryBlockers.Count == 0;
+}
 
 public sealed class MigrationOptions
 {
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(60);
     public int CommandTimeoutSeconds { get; set; } = 300;
     public string HistorySchema { get; set; } = "schemastride";
+    public Func<MigrationFailureContext, string?>? DiagnosticFormatter { get; set; }
 }
 
 public sealed class DatabaseProviderCapabilities
@@ -265,7 +346,17 @@ public interface IMigrationEngine
     ValueTask<MigrationStatus> GetStatusAsync(MigrationTarget target, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<AppliedMigration>> GetHistoryAsync(MigrationTarget target, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<MigrationExecutionAttempt>> GetExecutionAttemptsAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<MigrationRecoveryOperation>> GetRecoveryOperationsAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<MigrationRecoveryResult> RecoverAsync(MigrationTarget target, MigrationRecoveryRequest request, CancellationToken cancellationToken = default);
 }
+
+public sealed record MigrationRecoveryResult(
+    MigrationTarget Target,
+    Guid? OperationId,
+    MigrationIdentity Identity,
+    MigrationRecoveryAction Action,
+    bool Succeeded,
+    string? Failure);
 
 public interface IMigrationDatabaseProvider
 {
@@ -280,11 +371,13 @@ public interface IMigrationDatabaseSession : IAsyncDisposable
     ValueTask EnsureHistoryAsync(string schema, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<AppliedMigration>> ReadAppliedAsync(string schema, CancellationToken cancellationToken = default);
     ValueTask<IReadOnlyList<MigrationExecutionAttempt>> ReadAttemptsAsync(string schema, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<MigrationRecoveryOperation>> ReadRecoveryOperationsAsync(string schema, CancellationToken cancellationToken = default);
     ValueTask<DbTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default);
     ValueTask<Guid> StartAttemptAsync(string schema, MigrationDefinition migration, int attemptNumber, CancellationToken cancellationToken = default);
     ValueTask RecordSuccessAsync(string schema, MigrationDefinition migration, string checksum, Guid attemptId, TimeSpan duration, DbTransaction transaction, CancellationToken cancellationToken = default);
-    ValueTask RecordFailureAsync(string schema, Guid attemptId, string outcome, string diagnostic, CancellationToken cancellationToken = default);
+    ValueTask RecordFailureAsync(string schema, Guid attemptId, string outcome, MigrationFailurePhase phase, string? sqlState, string diagnostic, CancellationToken cancellationToken = default);
     ValueTask RecordNonTransactionalSuccessAsync(string schema, MigrationDefinition migration, string checksum, Guid attemptId, TimeSpan duration, CancellationToken cancellationToken = default);
+    ValueTask RecordRecoveryAsync(string schema, MigrationDefinition migration, string checksum, MigrationExecutionAttempt attempt, MigrationRecoveryRequest request, Guid operationId, CancellationToken cancellationToken = default);
 }
 
 public static class Identifier

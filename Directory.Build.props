@@ -7,7 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);1591</NoWarn>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <PackageVersion>1.0.0-rc.3</PackageVersion>
+    <PackageVersion>1.0.0-rc.4</PackageVersion>
     <Authors>Sameer Anand</Authors>
     <RepositoryType>git</RepositoryType>
     <RepositoryUrl>https://github.com/sameeranand2711/SchemaStride</RepositoryUrl>

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: schemastride_test
+          POSTGRES_USER: schemastride_test
+          POSTGRES_PASSWORD: schemastride_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U schemastride_test -d schemastride_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      SCHEMASTRIDE_TEST_POSTGRES: Host=localhost;Port=5432;Database=schemastride_test;Username=schemastride_test;Password=schemastride_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test Release solution
+        run: dotnet test SchemaStride.slnx --configuration Release
