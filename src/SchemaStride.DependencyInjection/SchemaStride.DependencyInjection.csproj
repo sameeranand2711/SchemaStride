@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>SchemaStride.DependencyInjection</PackageId>
+    <Description>Standard dependency injection and explicit startup integration for SchemaStride.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SchemaStride.Abstractions\SchemaStride.Abstractions.csproj" />
+    <ProjectReference Include="..\SchemaStride.Core\SchemaStride.Core.csproj" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>SchemaStride.PostgreSql</PackageId>
+    <Description>PostgreSQL locking, migration history and transactional session provider for SchemaStride.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SchemaStride.Abstractions\SchemaStride.Abstractions.csproj" />
+    <PackageReference Include="Npgsql" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

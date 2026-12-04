@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>SchemaStride</PackageId>
+    <Description>Convenience package for SchemaStride PostgreSQL migration orchestration.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SchemaStride.Core\SchemaStride.Core.csproj" />
+    <ProjectReference Include="..\SchemaStride.PostgreSql\SchemaStride.PostgreSql.csproj" />
+    <ProjectReference Include="..\SchemaStride.DependencyInjection\SchemaStride.DependencyInjection.csproj" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>
