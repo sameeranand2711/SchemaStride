@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Sample.Payments.Database</PackageId>
+    <Version>1.0.0-rc.3</Version>
+    <Description>Demonstration SchemaStride payments database migrations.</Description>
+    <IsPackable>true</IsPackable>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\SchemaStride.Abstractions\SchemaStride.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\SchemaStride.Core\SchemaStride.Core.csproj" />
+    <EmbeddedResource Include="Migrations\*.sql" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>
