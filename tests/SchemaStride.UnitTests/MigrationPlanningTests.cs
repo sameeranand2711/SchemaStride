@@ -55,6 +55,37 @@ public sealed class MigrationPlanningTests
     }
 
     [Fact]
+    public void RecoveryAttemptsBlockPreviewUntilAnExplicitDecisionIsRecorded()
+    {
+        var migration = Sql("Orders", "CreateOrders", 1);
+        var module = new MigrationModule("Orders", [migration]);
+        var attempt = new MigrationExecutionAttempt(
+            Guid.NewGuid(),
+            migration.Identity,
+            1,
+            DateTimeOffset.UtcNow,
+            DateTimeOffset.UtcNow,
+            "RolledBack",
+            "SQLSTATE 22012: division by zero",
+            MigrationExecutionMode.Transactional,
+            FailurePhase: MigrationFailurePhase.MigrationExecution,
+            SqlState: "22012");
+        var planner = new MigrationPlanner();
+        var target = new MigrationTarget("Primary");
+        var capabilities = new DatabaseProviderCapabilities("PostgreSQL", []);
+
+        var blocked = planner.CreatePlan(target, [module], [], capabilities, [attempt]);
+        var resolved = planner.CreatePlan(target, [module], [], capabilities,
+            [attempt with { RecoveryStatus = "RetryAuthorizedAfterRollback" }]);
+
+        Assert.False(blocked.CanExecute);
+        Assert.Equal(attempt.AttemptId, Assert.Single(blocked.RecoveryBlockers).AttemptId);
+        Assert.Equal(MigrationFailurePhase.MigrationExecution, blocked.RecoveryBlockers[0].FailurePhase);
+        Assert.Equal("22012", blocked.RecoveryBlockers[0].SqlState);
+        Assert.True(resolved.CanExecute);
+    }
+
+    [Fact]
     public void ChecksumsAreStableAcrossPackageReleasesAndIncludeExecutionMetadata()
     {
         var migration = Sql("Accounts", "Create", 1);

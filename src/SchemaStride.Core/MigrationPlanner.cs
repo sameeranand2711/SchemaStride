@@ -6,7 +6,8 @@ public sealed class MigrationPlanner
         MigrationTarget target,
         IReadOnlyList<MigrationModule> modules,
         IReadOnlyList<AppliedMigration> applied,
-        DatabaseProviderCapabilities capabilities)
+        DatabaseProviderCapabilities capabilities,
+        IReadOnlyList<MigrationExecutionAttempt>? attempts = null)
     {
         var errors = new List<string>();
         var migrations = modules.SelectMany(module => module.Migrations).ToArray();
@@ -95,12 +96,32 @@ public sealed class MigrationPlanner
         }
 
         var pending = orderedMigrations.Where(migration => !appliedByIdentity.ContainsKey(migration.Identity)).ToArray();
+        var attemptsByIdentity = (attempts ?? Array.Empty<MigrationExecutionAttempt>())
+            .GroupBy(attempt => attempt.Identity)
+            .ToDictionary(
+                group => group.Key,
+                group => group.MaxBy(attempt => attempt.AttemptNumber)!);
+        var blockers = pending
+            .Where(migration => attemptsByIdentity.TryGetValue(migration.Identity, out var latest) &&
+                                latest.RecoveryStatus is null)
+            .Select(migration => attemptsByIdentity[migration.Identity])
+            .Select(attempt => new MigrationRecoveryRequirement(
+                attempt.Identity,
+                attempt.AttemptId,
+                attempt.Outcome,
+                attempt.ExecutionMode,
+                attempt.FailurePhase,
+                attempt.SqlState,
+                attempt.Diagnostic))
+            .ToArray();
+
         return new MigrationPlan(
             target,
             Array.AsReadOnly(modules.ToArray()),
             Array.AsReadOnly(pending),
             Array.AsReadOnly(applied.ToArray()),
-            Array.AsReadOnly(errors.Distinct(StringComparer.Ordinal).ToArray()));
+            Array.AsReadOnly(errors.Distinct(StringComparer.Ordinal).ToArray()),
+            Array.AsReadOnly(blockers));
     }
 
     private static void AddEdge(

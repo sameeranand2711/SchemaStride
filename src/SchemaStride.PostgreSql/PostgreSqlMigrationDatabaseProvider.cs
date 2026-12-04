@@ -35,6 +35,9 @@ public sealed class PostgreSqlMigrationDatabaseProvider : IMigrationDatabaseProv
         var connection = await _connectionFactory(target, cancellationToken).ConfigureAwait(false);
         try
         {
+            if (connection is NpgsqlConnection npgsqlConnection &&
+                new NpgsqlConnectionStringBuilder(npgsqlConnection.ConnectionString).Multiplexing)
+                throw new InvalidOperationException("Npgsql multiplexing must be disabled for session-affine advisory locks.");
             if (connection.State != ConnectionState.Open)
                 await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             return new PostgreSqlMigrationDatabaseSession(connection);
@@ -47,7 +50,7 @@ public sealed class PostgreSqlMigrationDatabaseProvider : IMigrationDatabaseProv
     }
 }
 
-internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection) : IMigrationDatabaseSession
+internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection) : IMigrationDatabaseSession, IMigrationFailureDetailsProvider
 {
     private const long AdvisoryLockKey = 6000000000000000001L;
     private bool _disposed;
@@ -57,13 +60,26 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
     public async ValueTask<IAsyncDisposable> AcquireLockAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         var started = System.Diagnostics.Stopwatch.StartNew();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
         while (started.Elapsed < timeout)
         {
             cancellationToken.ThrowIfCancellationRequested();
             await using var command = Connection.CreateCommand();
             command.CommandText = "SELECT pg_try_advisory_lock(@key)";
             AddParameter(command, "key", AdvisoryLockKey);
-            var acquired = Equals(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), true);
+            bool acquired;
+            try
+            {
+                acquired = Equals(await command.ExecuteScalarAsync(deadline.Token).ConfigureAwait(false), true);
+            }
+            catch (Exception exception) when (
+                (exception is OperationCanceledException or NpgsqlException) &&
+                deadline.IsCancellationRequested &&
+                !cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out after {timeout} while acquiring the SchemaStride PostgreSQL advisory lock.", exception);
+            }
             var remaining = timeout - started.Elapsed;
             if (acquired)
             {
@@ -77,7 +93,14 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
             if (remaining <= TimeSpan.Zero)
                 break;
             var delay = remaining < TimeSpan.FromMilliseconds(200) ? remaining : TimeSpan.FromMilliseconds(200);
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(delay, deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out after {timeout} while acquiring the SchemaStride PostgreSQL advisory lock.");
+            }
         }
         throw new TimeoutException($"Timed out after {timeout} while acquiring the SchemaStride PostgreSQL advisory lock.");
     }
@@ -94,15 +117,17 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
                 value text NOT NULL
             );
             INSERT INTO {quoted}.infrastructure_metadata (key, value)
-            VALUES ('layout_version', '1')
+            VALUES ('layout_version', '2')
             ON CONFLICT (key) DO NOTHING;
-            DO $schemastride$
-            BEGIN
-                IF (SELECT value FROM {quoted}.infrastructure_metadata WHERE key = 'layout_version') <> '1' THEN
-                    RAISE EXCEPTION 'Unsupported SchemaStride history layout version';
-                END IF;
-            END
-            $schemastride$;
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using var verify = Connection.CreateCommand();
+        verify.CommandText = $"SELECT value FROM {quoted}.infrastructure_metadata WHERE key = 'layout_version'";
+        var currentLayout = Convert.ToString(await verify.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+        if (currentLayout is not ("1" or "2"))
+            throw new InvalidOperationException($"Unsupported SchemaStride history layout version '{currentLayout ?? "(missing)"}'; this provider supports layouts 1 and 2.");
+
+        command.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {quoted}.applied_migrations (
                 module_id text NOT NULL,
                 migration_id text NOT NULL,
@@ -131,10 +156,35 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
                 outcome text NOT NULL,
                 execution_mode text NOT NULL,
                 diagnostic text NULL,
+                recovery_status text NULL,
+                failure_phase text NULL,
+                sql_state text NULL,
                 UNIQUE (module_id, migration_id, attempt_number)
             );
             """;
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await using var upgrade = Connection.CreateCommand();
+        upgrade.CommandText = $"""
+            ALTER TABLE {quoted}.migration_attempts ADD COLUMN IF NOT EXISTS recovery_status text NULL;
+            ALTER TABLE {quoted}.migration_attempts ADD COLUMN IF NOT EXISTS failure_phase text NULL;
+            ALTER TABLE {quoted}.migration_attempts ADD COLUMN IF NOT EXISTS sql_state text NULL;
+            CREATE TABLE IF NOT EXISTS {quoted}.administrative_operations (
+                operation_id uuid PRIMARY KEY,
+                attempt_id uuid NOT NULL,
+                module_id text NOT NULL,
+                migration_id text NOT NULL,
+                operation text NOT NULL,
+                expected_checksum text NOT NULL,
+                operator text NOT NULL,
+                justification text NOT NULL,
+                confirmed boolean NOT NULL CHECK (confirmed),
+                recorded_at_utc timestamptz NOT NULL
+            );
+            UPDATE {quoted}.infrastructure_metadata
+            SET value = '2'
+            WHERE key = 'layout_version' AND value = '1';
+            """;
+        await upgrade.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<IReadOnlyList<AppliedMigration>> ReadAppliedAsync(string schema, CancellationToken cancellationToken = default)
@@ -170,13 +220,26 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
     {
         if (!await TableExistsAsync(schema, "migration_attempts", cancellationToken).ConfigureAwait(false))
             return Array.Empty<MigrationExecutionAttempt>();
+        var layout = await ReadHistoryLayoutAsync(schema, cancellationToken).ConfigureAwait(false);
         await using var command = Connection.CreateCommand();
-        command.CommandText = $"""
-            SELECT attempt_id, module_id, migration_id, attempt_number, started_at_utc,
-                   completed_at_utc, outcome, diagnostic, execution_mode
-            FROM {Quote(schema)}.migration_attempts
-            ORDER BY started_at_utc, attempt_id
-            """;
+        command.CommandText = layout switch
+        {
+            "1" => $"""
+                SELECT attempt_id, module_id, migration_id, attempt_number, started_at_utc,
+                       completed_at_utc, outcome, diagnostic, execution_mode,
+                       NULL::text AS recovery_status, NULL::text AS failure_phase, NULL::text AS sql_state
+                FROM {Quote(schema)}.migration_attempts
+                ORDER BY started_at_utc, attempt_id
+                """,
+            "2" => $"""
+                SELECT attempt_id, module_id, migration_id, attempt_number, started_at_utc,
+                       completed_at_utc, outcome, diagnostic, execution_mode, recovery_status,
+                       failure_phase, sql_state
+                FROM {Quote(schema)}.migration_attempts
+                ORDER BY started_at_utc, attempt_id
+                """,
+            _ => throw new InvalidOperationException($"Unsupported SchemaStride history layout version '{layout}'.")
+        };
         var attempts = new List<MigrationExecutionAttempt>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -189,9 +252,42 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
                 reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
                 reader.GetString(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7),
-                Enum.Parse<MigrationExecutionMode>(reader.GetString(8), ignoreCase: false)));
+                Enum.Parse<MigrationExecutionMode>(reader.GetString(8), ignoreCase: false),
+                reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.IsDBNull(10) ? null : Enum.Parse<MigrationFailurePhase>(reader.GetString(10), ignoreCase: false),
+                reader.IsDBNull(11) ? null : reader.GetString(11)));
         }
         return Array.AsReadOnly(attempts.ToArray());
+    }
+
+    public async ValueTask<IReadOnlyList<MigrationRecoveryOperation>> ReadRecoveryOperationsAsync(
+        string schema,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await TableExistsAsync(schema, "administrative_operations", cancellationToken).ConfigureAwait(false))
+            return Array.Empty<MigrationRecoveryOperation>();
+        await using var command = Connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT operation_id, attempt_id, module_id, migration_id, operation, expected_checksum,
+                   operator, justification, recorded_at_utc
+            FROM {Quote(schema)}.administrative_operations
+            ORDER BY recorded_at_utc, operation_id
+            """;
+        var operations = new List<MigrationRecoveryOperation>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            operations.Add(new MigrationRecoveryOperation(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                new MigrationIdentity(reader.GetString(2), reader.GetString(3)),
+                Enum.Parse<MigrationRecoveryAction>(reader.GetString(4), ignoreCase: false),
+                reader.GetString(5),
+                reader.GetString(6),
+                reader.GetString(7),
+                reader.GetFieldValue<DateTimeOffset>(8)));
+        }
+        return Array.AsReadOnly(operations.ToArray());
     }
 
     public ValueTask<DbTransaction> BeginTransactionAsync(CancellationToken cancellationToken = default) =>
@@ -232,11 +328,18 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
             AddMigrationParameters(applied, migration, checksum, attemptId, duration);
             await applied.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        await UpdateAttemptAsync(schema, attemptId, "Succeeded", duration, null, transaction, cancellationToken).ConfigureAwait(false);
+        await UpdateAttemptAsync(schema, attemptId, "Succeeded", duration, null, null, null, transaction, cancellationToken).ConfigureAwait(false);
     }
 
-    public ValueTask RecordFailureAsync(string schema, Guid attemptId, string outcome, string diagnostic, CancellationToken cancellationToken = default) =>
-        UpdateAttemptAsync(schema, attemptId, outcome, null, diagnostic, null, cancellationToken);
+    public ValueTask RecordFailureAsync(
+        string schema,
+        Guid attemptId,
+        string outcome,
+        MigrationFailurePhase phase,
+        string? sqlState,
+        string diagnostic,
+        CancellationToken cancellationToken = default) =>
+        UpdateAttemptAsync(schema, attemptId, outcome, null, diagnostic, phase, sqlState, null, cancellationToken);
 
     public async ValueTask RecordNonTransactionalSuccessAsync(string schema, MigrationDefinition migration, string checksum, Guid attemptId, TimeSpan duration, CancellationToken cancellationToken = default)
     {
@@ -254,7 +357,7 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
                 """;
             AddMigrationParameters(applied, migration, checksum, attemptId, duration);
             await applied.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            await UpdateAttemptAsync(schema, attemptId, "Succeeded", duration, null, transaction, cancellationToken).ConfigureAwait(false);
+            await UpdateAttemptAsync(schema, attemptId, "Succeeded", duration, null, null, null, transaction, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -262,6 +365,107 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
             await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+    }
+
+    public async ValueTask RecordRecoveryAsync(
+    string schema,
+    MigrationDefinition migration,
+    string checksum,
+    MigrationExecutionAttempt attempt,
+    MigrationRecoveryRequest request,
+    Guid operationId,
+    CancellationToken cancellationToken = default)
+    {
+        if (request.Identity != migration.Identity || attempt.Identity != migration.Identity)
+            throw new ArgumentException("Recovery request, attempt, and migration identities must match.", nameof(request));
+        if (!string.Equals(request.ExpectedChecksum, checksum, StringComparison.Ordinal))
+            throw new ArgumentException("The recovery checksum must match the registered migration.", nameof(request));
+
+        var recoveryStatus = request.Action switch
+        {
+            MigrationRecoveryAction.RetryAfterConfirmedRollback => "RetryAuthorizedAfterRollback",
+            MigrationRecoveryAction.AuthorizeRetryAfterAssessment => "RetryAuthorizedAfterAssessment",
+            MigrationRecoveryAction.ConfirmExternallyApplied => "ConfirmedExternallyApplied",
+            _ => throw new ArgumentOutOfRangeException(nameof(request), "Unsupported migration recovery action.")
+        };
+        await using var transaction = await Connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using (var update = Connection.CreateCommand())
+            {
+                update.Transaction = transaction;
+                update.CommandText = $"""
+                UPDATE {Quote(schema)}.migration_attempts
+                SET recovery_status = @status
+                WHERE attempt_id = @attempt
+                  AND module_id = @module
+                  AND migration_id = @migration
+                  AND recovery_status IS NULL
+                """;
+                AddParameter(update, "status", recoveryStatus);
+                AddParameter(update, "attempt", attempt.AttemptId);
+                AddParameter(update, "module", migration.Identity.ModuleId);
+                AddParameter(update, "migration", migration.Identity.MigrationId);
+                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+                    throw new InvalidOperationException($"Execution attempt '{attempt.AttemptId}' has already been resolved or does not exist.");
+            }
+
+            if (request.Action == MigrationRecoveryAction.ConfirmExternallyApplied)
+            {
+                await using var applied = Connection.CreateCommand();
+                applied.Transaction = transaction;
+                applied.CommandText = $"""
+                INSERT INTO {Quote(schema)}.applied_migrations
+                    (module_id, migration_id, migration_version, description, checksum, checksum_algorithm,
+                     package_id, package_version, applied_at_utc, duration_ms, execution_mode, application_method, attempt_id)
+                VALUES (@module, @migration, @version, @description, @checksum, 'SHA256',
+                        @package, @packageVersion, @applied, 0, @mode, 'Recovered', @attempt)
+                """;
+                AddMigrationParameters(applied, migration, checksum, attempt.AttemptId, TimeSpan.Zero);
+                await applied.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (var audit = Connection.CreateCommand())
+            {
+                audit.Transaction = transaction;
+                audit.CommandText = $"""
+                INSERT INTO {Quote(schema)}.administrative_operations
+                    (operation_id, attempt_id, module_id, migration_id, operation, expected_checksum,
+                     operator, justification, confirmed, recorded_at_utc)
+                VALUES (@operation, @attempt, @module, @migration, @action, @checksum,
+                        @operator, @justification, TRUE, @recorded)
+                """;
+                AddParameter(audit, "operation", operationId);
+                AddParameter(audit, "attempt", attempt.AttemptId);
+                AddParameter(audit, "module", migration.Identity.ModuleId);
+                AddParameter(audit, "migration", migration.Identity.MigrationId);
+                AddParameter(audit, "action", request.Action.ToString());
+                AddParameter(audit, "checksum", checksum);
+                AddParameter(audit, "operator", request.Operator);
+                AddParameter(audit, "justification", request.Justification);
+                AddParameter(audit, "recorded", DateTimeOffset.UtcNow);
+                await audit.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public MigrationProviderFailureDetails GetFailureDetails(Exception exception)
+    {
+        NpgsqlException? npgsql = null;
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is PostgresException postgres)
+                return new MigrationProviderFailureDetails(postgres.SqlState, postgres.MessageText);
+            npgsql ??= current as NpgsqlException;
+        }
+        return new MigrationProviderFailureDetails(null, npgsql?.Message);
     }
 
     public async ValueTask DisposeAsync()
@@ -281,12 +485,26 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
         return Equals(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), true);
     }
 
+    private async ValueTask<string> ReadHistoryLayoutAsync(string schema, CancellationToken cancellationToken)
+    {
+        if (!await TableExistsAsync(schema, "infrastructure_metadata", cancellationToken).ConfigureAwait(false))
+            throw new InvalidOperationException($"SchemaStride migration attempts exist in schema '{schema}' without infrastructure metadata.");
+        await using var command = Connection.CreateCommand();
+        command.CommandText = $"SELECT value FROM {Quote(schema)}.infrastructure_metadata WHERE key = 'layout_version'";
+        var layout = Convert.ToString(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+        return layout is "1" or "2"
+            ? layout
+            : throw new InvalidOperationException($"Unsupported SchemaStride history layout version '{layout ?? "(missing)"}'.");
+    }
+
     private async ValueTask UpdateAttemptAsync(
         string schema,
         Guid attemptId,
         string outcome,
         TimeSpan? duration,
         string? diagnostic,
+        MigrationFailurePhase? phase,
+        string? sqlState,
         DbTransaction? transaction,
         CancellationToken cancellationToken)
     {
@@ -295,13 +513,16 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
         command.CommandText = $"""
             UPDATE {Quote(schema)}.migration_attempts
             SET outcome = @outcome, completed_at_utc = @completed,
-                duration_ms = @duration, diagnostic = @diagnostic
+                duration_ms = @duration, diagnostic = @diagnostic,
+                failure_phase = @phase, sql_state = @sqlState
             WHERE attempt_id = @id AND outcome = 'Started'
             """;
         AddParameter(command, "outcome", outcome);
         AddParameter(command, "completed", DateTimeOffset.UtcNow);
         AddParameter(command, "duration", duration is null ? DBNull.Value : (object)(long)duration.Value.TotalMilliseconds);
         AddParameter(command, "diagnostic", diagnostic is null ? DBNull.Value : diagnostic);
+        AddParameter(command, "phase", phase is null ? DBNull.Value : phase.Value.ToString());
+        AddParameter(command, "sqlState", sqlState is null ? DBNull.Value : sqlState);
         AddParameter(command, "id", attemptId);
         if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
             throw new InvalidOperationException($"Execution attempt '{attemptId}' is missing or is no longer in Started state.");
