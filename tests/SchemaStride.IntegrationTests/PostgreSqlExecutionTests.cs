@@ -79,6 +79,57 @@ public sealed class PostgreSqlExecutionTests
     }
 
     [Fact]
+    public async Task DefaultDiagnosticsOmitValuesEmbeddedInPostgreSqlMessages()
+    {
+        var connectionString = GetConnectionString();
+        var historySchema = $"ss_redaction_{Guid.NewGuid():N}";
+        var moduleId = $"Redaction.{Guid.NewGuid():N}";
+        var target = new MigrationTarget("Diagnostics");
+        const string sensitiveValue = "schemastride-sensitive-marker";
+        var migration = new MigrationDefinition(
+            new MigrationIdentity(moduleId, "InvalidInteger"),
+            1,
+            "Cause a PostgreSQL input conversion error",
+            $"SELECT '{sensitiveValue}'::integer;");
+        var registry = new MigrationRegistry();
+        registry.Register(new MigrationModule(moduleId, [migration]));
+        var provider = new PostgreSqlMigrationDatabaseProvider(connectionString);
+        var options = new MigrationOptions { HistorySchema = historySchema };
+        var engine = new MigrationEngine(registry, provider, options);
+
+        try
+        {
+            var failure = await engine.MigrateAsync(target);
+            Assert.Equal("22P02", failure.FailureInfo?.SqlState);
+            Assert.DoesNotContain(sensitiveValue, failure.FailureInfo?.Diagnostic ?? string.Empty, StringComparison.Ordinal);
+            var attempt = Assert.Single(await engine.GetExecutionAttemptsAsync(target));
+            Assert.DoesNotContain(sensitiveValue, attempt.Diagnostic ?? string.Empty, StringComparison.Ordinal);
+
+            var recovery = await engine.RecoverAsync(target, new MigrationRecoveryRequest(
+                migration.Identity,
+                attempt.AttemptId,
+                MigrationChecksum.Compute(migration),
+                MigrationRecoveryAction.RetryAfterConfirmedRollback,
+                "integration-test",
+                "Authorize a second diagnostic check after confirmed rollback.",
+                true));
+            Assert.True(recovery.Succeeded, recovery.Failure);
+
+            var optedIn = new MigrationEngine(registry, provider, new MigrationOptions
+            {
+                HistorySchema = historySchema,
+                DiagnosticFormatter = context => context.ProviderMessage
+            });
+            var detailedFailure = await optedIn.MigrateAsync(target);
+            Assert.Contains(sensitiveValue, detailedFailure.FailureInfo?.Diagnostic ?? string.Empty, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await DropSchemaAsync(connectionString, historySchema);
+        }
+    }
+
+    [Fact]
     public async Task PartialNontransactionalEffectsCanBeConfirmedWithAnAuditedHistoryRecord()
     {
         var connectionString = GetConnectionString();

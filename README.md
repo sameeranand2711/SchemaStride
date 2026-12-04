@@ -6,7 +6,7 @@ SchemaStride is a .NET 10 library for registering migrations owned by applicatio
 
 The central boundary is: **SchemaStride owns the migration process; consuming modules own their migration definitions and database structures.**
 
-> **Release status:** `1.0.0-rc.4` adds explicit audited recovery decisions and truthful readiness reporting. It remains a release candidate; evaluate the recovery procedure against your operational controls before unattended production use.
+> **Release status:** `1.0.0-rc.5` adds explicit audited recovery decisions, truthful readiness reporting, and value-safe default diagnostics. It remains a release candidate; evaluate the recovery procedure against your operational controls before unattended production use.
 
 ## Introduction
 
@@ -24,7 +24,7 @@ It targets `net10.0` and currently includes the PostgreSQL provider. It is not a
 | `SchemaStride.DependencyInjection` | Standard DI and explicit startup migration integration. | Using `IServiceCollection`. |
 | `SchemaStride` | Dependency-only convenience package for Core, PostgreSql, and DependencyInjection. | Standard PostgreSQL application use. |
 
-No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.4` for all five runtime packages.
+No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.5` for all five runtime packages.
 
 ## Getting started
 
@@ -33,13 +33,13 @@ Prerequisites: .NET 10 SDK and PostgreSQL 15 or later. For a local-only feed, bu
 Install the aggregate package and PostgreSQL provider:
 
 ```powershell
-dotnet add package SchemaStride --version 1.0.0-rc.4
+dotnet add package SchemaStride --version 1.0.0-rc.5
 ```
 
 The aggregate package already brings in PostgreSQL and DI integration. Configure a local feed:
 
 ```powershell
-$feed = (Resolve-Path ..\packages\1.0.0-rc.4).Path
+$feed = (Resolve-Path ..\packages\1.0.0-rc.5).Path
 dotnet nuget add source $feed --name SchemaStrideLocal
 ```
 
@@ -165,7 +165,7 @@ The preview is advisory and does not reserve database state. A later execution r
 The default PostgreSQL schema is `schemastride`, containing:
 
 - `applied_migrations`: authoritative applied identity, version, description, SHA-256, package metadata, UTC timestamp, elapsed milliseconds, execution mode, method, and attempt ID.
-- `migration_attempts`: durable started/succeeded/rolled-back/commit-uncertain/partial-effects attempts, timestamps, execution mode, failure phase, SQLSTATE, bounded diagnostic, and recovery status.
+- `migration_attempts`: durable started/succeeded/rolled-back/commit-uncertain/partial-effects attempts, timestamps, execution mode, failure phase, SQLSTATE, bounded default-safe diagnostic, and recovery status. A custom diagnostic formatter may deliberately return sensitive provider details.
 - `administrative_operations`: append-only, transactionally persisted recovery decisions with attempt and migration identity, expected checksum, action, operator, justification, confirmation, and UTC timestamp.
 - `infrastructure_metadata`: current history layout version (`2`). Existing layout version 1 histories are upgraded under the migration lock; previews read version 1 without initializing or modifying it.
 
@@ -201,7 +201,7 @@ if (!result.Succeeded)
 
 `RetryAfterConfirmedRollback` is accepted only for an attempt whose transaction rollback was recorded as confirmed. `AuthorizeRetryAfterAssessment` requires an operator to assess and correct uncertain or partial effects. `ConfirmExternallyApplied` records an `applied_migrations` row with method `Recovered`; use it only after independently verifying that the intended migration effects are complete and match the registered checksum. Every decision requires the exact latest attempt ID, expected checksum, operator, nonempty justification, and explicit confirmation. Original attempt outcomes remain intact; recovery state and audit entry are stored atomically, and external-effect claims are operator assertions rather than engine verification. Recovery is not baselining.
 
-Execution failures expose structured migration identity, attempt ID, phase, exception type, SQLSTATE where available, and a bounded safe diagnostic. The PostgreSQL provider reports server message text without SQL or parameter values. Applications may use `MigrationOptions.DiagnosticFormatter` to control the surfaced diagnostic; do not return secrets or query values from custom formatters.
+Execution failures expose structured migration identity, attempt ID, phase, exception type, SQLSTATE where available, and a bounded diagnostic. By default, the diagnostic includes only the exception type and SQLSTATE; raw PostgreSQL messages are not returned or persisted because they can contain SQL input values. `MigrationOptions.DiagnosticFormatter` is an explicit opt-in and receives the raw provider message, which may contain sensitive data. Use it only when that information is safe to expose and persist.
 
 ## Database baselining
 
@@ -299,7 +299,7 @@ $env:SCHEMASTRIDE_TEST_POSTGRES = "Host=localhost;Port=5435;Database=schemastrid
 dotnet test tests\SchemaStride.IntegrationTests -c Release
 ```
 
-GitHub Actions runs the Release solution tests against a disposable PostgreSQL 17 service. Create local packages with `dotnet pack` for the five projects and the sample module projects. Versions `1.0.0-rc.1`, `1.0.0-rc.2`, and `1.0.0-rc.3` were issued previously and remain immutable. This release uses `1.0.0-rc.4`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
+GitHub Actions runs the Release solution tests against a disposable PostgreSQL 17 service. Create local packages with `dotnet pack` for the five projects and the sample module projects. Versions `1.0.0-rc.1` through `1.0.0-rc.4` were issued previously and remain immutable. This release uses `1.0.0-rc.5`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
 
 ### Current support and deferred capabilities
 

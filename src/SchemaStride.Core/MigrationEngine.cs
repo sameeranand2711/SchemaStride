@@ -337,9 +337,7 @@ public sealed class MigrationEngine : IMigrationEngine
         var context = new MigrationFailureContext(identity, attemptId, phase, exception.GetType().Name, details.SqlState, details.Message);
         var formatted = _options.DiagnosticFormatter?.Invoke(context);
         var message = string.IsNullOrWhiteSpace(formatted)
-            ? string.IsNullOrWhiteSpace(details.Message)
-                ? $"Migration execution failed ({exception.GetType().Name})."
-                : details.Message
+            ? $"Migration execution failed ({exception.GetType().Name})."
             : formatted.Trim();
         var diagnostic = BoundDiagnostic(details.SqlState is null ? message : $"SQLSTATE {details.SqlState}: {message}");
         return new MigrationFailureInfo(identity, attemptId, phase, exception.GetType().Name, details.SqlState, diagnostic);
