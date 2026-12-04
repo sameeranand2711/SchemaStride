@@ -63,10 +63,21 @@ internal sealed class PostgreSqlMigrationDatabaseSession(DbConnection connection
             await using var command = Connection.CreateCommand();
             command.CommandText = "SELECT pg_try_advisory_lock(@key)";
             AddParameter(command, "key", AdvisoryLockKey);
-            if (Equals(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), true))
-                return new AdvisoryLock(this);
+            var acquired = Equals(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), true);
             var remaining = timeout - started.Elapsed;
-            await Task.Delay(remaining < TimeSpan.FromMilliseconds(200) ? remaining : TimeSpan.FromMilliseconds(200), cancellationToken).ConfigureAwait(false);
+            if (acquired)
+            {
+                if (remaining <= TimeSpan.Zero)
+                {
+                    await new AdvisoryLock(this).DisposeAsync().ConfigureAwait(false);
+                    break;
+                }
+                return new AdvisoryLock(this);
+            }
+            if (remaining <= TimeSpan.Zero)
+                break;
+            var delay = remaining < TimeSpan.FromMilliseconds(200) ? remaining : TimeSpan.FromMilliseconds(200);
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
         }
         throw new TimeoutException($"Timed out after {timeout} while acquiring the SchemaStride PostgreSQL advisory lock.");
     }

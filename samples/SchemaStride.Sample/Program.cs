@@ -33,8 +33,9 @@ switch (command)
             Console.WriteLine($"{module.ModuleId}: {module.Migrations.Count} migrations; schemas [{string.Join(", ", module.OwnedSchemas)}]");
         break;
     case "plan":
-        PrintPlan(await engine.PlanAsync(target));
-        break;
+        var plan = await engine.PlanAsync(target);
+        PrintPlan(plan);
+        return plan.CanExecute ? 0 : 1;
     case "status":
         var status = await engine.GetStatusAsync(target);
         Console.WriteLine($"Target: {target.Name}; applied: {status.AppliedMigrations.Count}; pending: {status.PendingMigrations.Count}");
@@ -50,17 +51,16 @@ switch (command)
             Console.WriteLine($"{attempt.StartedAtUtc:O} {attempt.Identity} attempt {attempt.AttemptNumber}: {attempt.Outcome} {attempt.Diagnostic}");
         break;
     case "migrate":
-        PrintResult(await engine.MigrateAsync(target));
-        break;
+        return PrintResult(await engine.MigrateAsync(target)) ? 0 : 1;
     case "demo-upgrade":
         Console.WriteLine("Applying every migration packaged in the currently installed sample modules.");
-        PrintResult(await engine.MigrateAsync(target));
-        break;
+        return PrintResult(await engine.MigrateAsync(target)) ? 0 : 1;
     case "demo-concurrency":
         var results = await Task.WhenAll(engine.MigrateAsync(target).AsTask(), engine.MigrateAsync(target).AsTask());
+        var allSucceeded = true;
         foreach (var result in results)
-            PrintResult(result);
-        break;
+            allSucceeded &= PrintResult(result);
+        return allSucceeded ? 0 : 1;
     default:
         Console.Error.WriteLine("Commands: modules, plan, status, history, attempts, migrate, demo-upgrade, demo-concurrency");
         return 2;
@@ -77,10 +77,11 @@ static void PrintPlan(MigrationPlan plan)
         Console.Error.WriteLine(error);
 }
 
-static void PrintResult(MigrationExecutionResult result)
+static bool PrintResult(MigrationExecutionResult result)
 {
     foreach (var migration in result.Applied)
         Console.WriteLine($"Applied {migration}");
     if (!result.Succeeded)
         Console.Error.WriteLine($"Failed {result.FailedMigration}: {result.Failure}; recovery required: {result.RequiresRecovery}");
+    return result.Succeeded;
 }
