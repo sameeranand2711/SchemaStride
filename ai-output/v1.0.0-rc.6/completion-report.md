@@ -59,6 +59,7 @@ Symbol-package hashes: 7E2FDF7F4046ED20596D8ADFA4FC34FFA82C445F32BFE65AEACE8E345
 
 - Branch: `feature/multi-target-migration-composition`
 - Base: `main`
+- Implementation commit: `19150813137370e0d8deb3fbc7b7bbcbf8ec4eaa`
 
 ## Known limitations
 
