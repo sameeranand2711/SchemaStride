@@ -12,6 +12,7 @@
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="Npgsql" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <ProjectReference Include="..\..\src\SchemaStride.Core\SchemaStride.Core.csproj" />
     <ProjectReference Include="..\..\src\SchemaStride.PostgreSql\SchemaStride.PostgreSql.csproj" />
     <ProjectReference Include="..\..\src\SchemaStride.DependencyInjection\SchemaStride.DependencyInjection.csproj" />

@@ -358,6 +358,78 @@ public sealed record MigrationRecoveryResult(
     bool Succeeded,
     string? Failure);
 
+public sealed record MigrationTargetRegistration(
+    MigrationTarget Target,
+    IMigrationRegistry Registry,
+    IMigrationDatabaseProvider Provider,
+    MigrationOptions Options,
+    string? PhysicalDatabaseIdentity = null)
+{
+    public MigrationOptions EffectiveOptions { get; } = CopyOptions(Options);
+
+    private static MigrationOptions CopyOptions(MigrationOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.LockTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "Lock timeout must be positive.");
+        if (options.CommandTimeoutSeconds <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "Command timeout must be positive.");
+        Identifier.Validate(options.HistorySchema, nameof(options));
+        return new MigrationOptions
+        {
+            LockTimeout = options.LockTimeout,
+            CommandTimeoutSeconds = options.CommandTimeoutSeconds,
+            HistorySchema = options.HistorySchema,
+            DiagnosticFormatter = options.DiagnosticFormatter
+        };
+    }
+}
+
+public sealed record MigrationTargetExecutionOptions(
+    IReadOnlyCollection<string>? TargetNames = null,
+    bool ContinueOnFailure = false);
+
+public sealed record MigrationTargetExecutionResult(
+    MigrationTarget Target,
+    MigrationExecutionResult Execution,
+    MigrationTargetOperationOutcome Outcome);
+
+public enum MigrationTargetOperationOutcome
+{
+    Completed,
+    Failed,
+    Cancelled,
+    Unexecuted
+}
+
+public interface IMigrationPhysicalDatabaseIdentityProvider
+{
+    ValueTask<string?> ResolvePhysicalDatabaseIdentityAsync(
+        MigrationTarget target,
+        CancellationToken cancellationToken = default);
+}
+
+public interface IMigrationTargetRegistry
+{
+    void Register(MigrationTargetRegistration registration);
+    bool TryGet(string targetName, out MigrationTargetRegistration? registration);
+    IReadOnlyList<MigrationTargetRegistration> Snapshot();
+}
+
+public interface IMigrationTargetEngine
+{
+    ValueTask<MigrationPlan> PlanAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<MigrationExecutionResult> MigrateAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<MigrationStatus> GetStatusAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<AppliedMigration>> GetHistoryAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<MigrationExecutionAttempt>> GetExecutionAttemptsAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<MigrationRecoveryOperation>> GetRecoveryOperationsAsync(MigrationTarget target, CancellationToken cancellationToken = default);
+    ValueTask<MigrationRecoveryResult> RecoverAsync(MigrationTarget target, MigrationRecoveryRequest request, CancellationToken cancellationToken = default);
+    ValueTask<IReadOnlyList<MigrationTargetExecutionResult>> MigrateTargetsAsync(
+        MigrationTargetExecutionOptions? options = null,
+        CancellationToken cancellationToken = default);
+}
+
 public interface IMigrationDatabaseProvider
 {
     DatabaseProviderCapabilities Capabilities { get; }

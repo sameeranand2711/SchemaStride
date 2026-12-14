@@ -26,4 +26,32 @@ public static class PostgreSqlServiceCollectionExtensions
             _ => new PostgreSqlMigrationDatabaseProvider(connectionFactory)));
         return services;
     }
+
+    public static IServiceCollection AddSchemaStridePostgreSql(
+        this IServiceCollection services,
+        string name,
+        string connectionString)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
+        services.AddKeyedSingleton<IMigrationDatabaseProvider>(
+            name,
+            (_, _) => new PostgreSqlMigrationDatabaseProvider(connectionString));
+        return services;
+    }
+
+    public static IServiceCollection AddSchemaStridePostgreSql(
+        this IServiceCollection services,
+        string name,
+        Func<MigrationTarget, CancellationToken, ValueTask<System.Data.Common.DbConnection>> connectionFactory)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(connectionFactory);
+        services.AddKeyedSingleton<IMigrationDatabaseProvider>(
+            name,
+            (_, _) => new PostgreSqlMigrationDatabaseProvider(connectionFactory));
+        return services;
+    }
 }

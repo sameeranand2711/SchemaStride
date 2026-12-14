@@ -4,7 +4,9 @@ using Npgsql;
 
 namespace SchemaStride.PostgreSql;
 
-public sealed class PostgreSqlMigrationDatabaseProvider : IMigrationDatabaseProvider
+public sealed class PostgreSqlMigrationDatabaseProvider :
+    IMigrationDatabaseProvider,
+    IMigrationPhysicalDatabaseIdentityProvider
 {
     private readonly Func<MigrationTarget, CancellationToken, ValueTask<DbConnection>> _connectionFactory;
 
@@ -47,6 +49,25 @@ public sealed class PostgreSqlMigrationDatabaseProvider : IMigrationDatabaseProv
             await connection.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    public async ValueTask<string?> ResolvePhysicalDatabaseIdentityAsync(
+        MigrationTarget target,
+        CancellationToken cancellationToken = default)
+    {
+        await using var session = await OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
+        await using var command = session.Connection.CreateCommand();
+        command.CommandText = """
+            SELECT CASE
+                       WHEN inet_server_addr() IS NULL THEN NULL
+                       ELSE inet_server_addr()::text || ':' ||
+                            inet_server_port()::text || '/' || current_database()
+                   END
+            """;
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is string identity && !string.IsNullOrWhiteSpace(identity)
+            ? $"PostgreSQL:{identity}"
+            : null;
     }
 }
 
