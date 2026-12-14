@@ -1,6 +1,8 @@
 using Npgsql;
 using SchemaStride;
 using SchemaStride.PostgreSql;
+using Microsoft.Extensions.DependencyInjection;
+using SchemaStride.DependencyInjection;
 
 namespace SchemaStride.IntegrationTests;
 
@@ -537,6 +539,140 @@ public sealed class PostgreSqlExecutionTests
                 cleanup);
             await command.ExecuteNonQueryAsync();
         }
+    }
+
+    [Fact]
+    public async Task MultipleTargetsUseDistinctDatabasesRegistriesAndIndependentHistory()
+    {
+        var adminConnectionString = GetConnectionString();
+        var databaseNames = new[]
+        {
+            $"ss_multi_a_{Guid.NewGuid():N}",
+            $"ss_multi_b_{Guid.NewGuid():N}"
+        };
+        var admin = new NpgsqlConnectionStringBuilder(adminConnectionString);
+        admin.Database = "postgres";
+        await CreateDatabaseAsync(admin.ConnectionString, databaseNames[0]);
+        await CreateDatabaseAsync(admin.ConnectionString, databaseNames[1]);
+
+        var builder = new NpgsqlConnectionStringBuilder(adminConnectionString);
+        var connections = databaseNames.Select(name =>
+        {
+            var targetBuilder = new NpgsqlConnectionStringBuilder(builder.ConnectionString)
+            {
+                Database = name
+            };
+            return targetBuilder.ConnectionString;
+        }).ToArray();
+
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddSchemaStride();
+            services.AddSchemaStridePostgreSql("database-a", connections[0]);
+            services.AddSchemaStridePostgreSql("database-b", connections[1]);
+            services.AddMigrationTarget("A", target => target
+                .UseProvider("database-a")
+                .Configure(options => options.HistorySchema = "target_a_history")
+                .AddMigrationProvider(new TargetMigrationProvider("TargetA",
+                    "CREATE TABLE target_a_marker (id integer PRIMARY KEY);")));
+            services.AddMigrationTarget("B", target => target
+                .UseProvider("database-b")
+                .Configure(options => options.HistorySchema = "target_b_history")
+                .AddMigrationProvider(new TargetMigrationProvider("TargetB",
+                    "CREATE TABLE target_b_marker (id integer PRIMARY KEY);")));
+
+            using var provider = services.BuildServiceProvider();
+            var engine = provider.GetRequiredService<IMigrationTargetEngine>();
+            var results = await engine.MigrateTargetsAsync(
+                new MigrationTargetExecutionOptions(ContinueOnFailure: false));
+
+            Assert.All(results, result => Assert.True(result.Execution.Succeeded, result.Execution.Failure));
+            Assert.Equal(2, results.Count);
+
+            var historyA = await engine.GetHistoryAsync(new MigrationTarget("A"));
+            var historyB = await engine.GetHistoryAsync(new MigrationTarget("B"));
+            Assert.Single(historyA);
+            Assert.Single(historyB);
+            Assert.Equal("TargetA", historyA[0].Identity.ModuleId);
+            Assert.Equal("TargetB", historyB[0].Identity.ModuleId);
+
+            await AssertTableExistsAsync(connections[0], "target_a_marker");
+            await AssertTableExistsAsync(connections[1], "target_b_marker");
+            await AssertTableMissingAsync(connections[0], "target_b_marker");
+            await AssertTableMissingAsync(connections[1], "target_a_marker");
+
+            var conflicting = new MigrationTargetRegistry();
+            conflicting.Register(new MigrationTargetRegistration(
+                new MigrationTarget("A"), new MigrationRegistry(),
+                new PostgreSqlMigrationDatabaseProvider(connections[0]),
+                new MigrationOptions(), "same-physical-database"));
+            conflicting.Register(new MigrationTargetRegistration(
+                new MigrationTarget("B"), new MigrationRegistry(),
+                new PostgreSqlMigrationDatabaseProvider(connections[1]),
+                new MigrationOptions(), "same-physical-database"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                conflicting.ValidatePhysicalDatabasesAsync().AsTask());
+        }
+        finally
+        {
+            await DropDatabaseAsync(admin.ConnectionString, databaseNames[0]);
+            await DropDatabaseAsync(admin.ConnectionString, databaseNames[1]);
+        }
+    }
+
+    private sealed class TargetMigrationProvider(string moduleId, string sql) : IMigrationProvider
+    {
+        public IReadOnlyCollection<MigrationModule> Modules { get; } =
+            Array.AsReadOnly(new[]
+            {
+                new MigrationModule(moduleId,
+                    [new MigrationDefinition(
+                        new MigrationIdentity(moduleId, "CreateMarker"),
+                        1,
+                        "Create target marker",
+                        sql)])
+            });
+    }
+
+    private static async Task CreateDatabaseAsync(string adminConnectionString, string databaseName)
+    {
+        await using var connection = new NpgsqlConnection(adminConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand($"CREATE DATABASE \"{databaseName}\"", connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task DropDatabaseAsync(string adminConnectionString, string databaseName)
+    {
+        await using var connection = new NpgsqlConnection(adminConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            $"DROP DATABASE IF EXISTS \"{databaseName}\" WITH (FORCE)",
+            connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task AssertTableExistsAsync(string connectionString, string tableName)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT to_regclass(@tableName) IS NOT NULL",
+            connection);
+        command.Parameters.AddWithValue("tableName", tableName);
+        Assert.True(Equals(await command.ExecuteScalarAsync(), true));
+    }
+
+    private static async Task AssertTableMissingAsync(string connectionString, string tableName)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT to_regclass(@tableName) IS NOT NULL",
+            connection);
+        command.Parameters.AddWithValue("tableName", tableName);
+        Assert.False(Equals(await command.ExecuteScalarAsync(), true));
     }
 
     private static string GetConnectionString() =>

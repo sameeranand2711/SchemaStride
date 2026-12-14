@@ -6,13 +6,13 @@ SchemaStride is a .NET 10 library for registering migrations owned by applicatio
 
 The central boundary is: **SchemaStride owns the migration process; consuming modules own their migration definitions and database structures.**
 
-> **Release status:** `1.0.0-rc.5` adds explicit audited recovery decisions, truthful readiness reporting, and value-safe default diagnostics. It remains a release candidate; evaluate the recovery procedure against your operational controls before unattended production use.
+> **Release status:** `1.0.0-rc.6` adds independently composed migration targets, named database providers and deterministic multi-target operations. It remains a release candidate; evaluate recovery and operational controls before unattended production use.
 
 ## Introduction
 
 SchemaStride currently supports independently registered modules, immutable SQL/programmatic definitions, deterministic dependency ordering, SHA-256 integrity checks, read-only previews, per-migration PostgreSQL transactions, nontransactional migrations, durable attempt/applied history, and PostgreSQL advisory locking.
 
-It targets `net10.0` and currently includes the PostgreSQL provider. It is not an ORM, schema-diff generator, SQL sandbox, backup system, distributed transaction coordinator, or database provisioning tool. Downgrades, automatic rollback, baselining, separate history stores, target-version constraints, and cross-database dependencies are not implemented in this release.
+It targets `net10.0` and currently includes the PostgreSQL provider. It is not an ORM, schema-diff generator, SQL sandbox, backup system, distributed transaction coordinator, or database provisioning tool. Downgrades, automatic rollback, baselining, module-owned separate history stores, target-version constraints, and cross-database dependencies are not implemented in this release.
 
 ## Package architecture
 
@@ -24,7 +24,7 @@ It targets `net10.0` and currently includes the PostgreSQL provider. It is not a
 | `SchemaStride.DependencyInjection` | Standard DI and explicit startup migration integration. | Using `IServiceCollection`. |
 | `SchemaStride` | Dependency-only convenience package for Core, PostgreSql, and DependencyInjection. | Standard PostgreSQL application use. |
 
-No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.5` for all five runtime packages.
+No ORM or other owner-built library is a mandatory dependency. Package versions are independently publishable in principle; this release uses `1.0.0-rc.6` for all five runtime packages.
 
 ## Getting started
 
@@ -33,13 +33,13 @@ Prerequisites: .NET 10 SDK and PostgreSQL 15 or later. For a local-only feed, bu
 Install the aggregate package and PostgreSQL provider:
 
 ```powershell
-dotnet add package SchemaStride --version 1.0.0-rc.5
+dotnet add package SchemaStride --version 1.0.0-rc.6
 ```
 
 The aggregate package already brings in PostgreSQL and DI integration. Configure a local feed:
 
 ```powershell
-$feed = (Resolve-Path ..\packages\1.0.0-rc.5).Path
+$feed = (Resolve-Path ..\packages\SchemaStride).Path
 dotnet nuget add source $feed --name SchemaStrideLocal
 ```
 
@@ -209,7 +209,74 @@ Baselining is not implemented. Do not mark migrations as applied by editing Sche
 
 ## Multiple database targets
 
-`MigrationTarget` has a stable name, and the PostgreSQL provider supports a consumer-supplied `(target, cancellationToken) => DbConnection` factory. A consumer can route different target names to separate PostgreSQL databases, and the advisory lock serializes operations if those connections reach the same physical database. The current engine shares one module registry, history schema, options snapshot, and plan per invocation; per-target module sets/history stores and cross-database coordination are not implemented. Cross-database dependencies and atomic transactions spanning databases are unsupported.
+`MigrationTarget` has a stable ordinal name. `1.0.0-rc.6` adds independent target composition: every target has its own registry, database provider, connection factory, history schema, options snapshot, lock and timeout policy. Registries are never shared unless the application explicitly supplies the same `IMigrationRegistry` instance.
+
+Register named PostgreSQL providers and targets:
+
+```csharp
+using SchemaStride;
+using SchemaStride.DependencyInjection;
+using SchemaStride.PostgreSql;
+
+services.AddSchemaStride();
+services.AddSchemaStridePostgreSql("identity-db", identityConnectionString);
+services.AddSchemaStridePostgreSql("payments-db", paymentsConnectionString);
+
+services.AddMigrationTarget("Identity", target => target
+    .UseProvider("identity-db")
+    .AddMigrationProvider<IdentityMigrations>()
+    .Configure(options =>
+    {
+        options.HistorySchema = "identity_schema";
+        options.LockTimeout = TimeSpan.FromSeconds(60);
+    }));
+
+services.AddMigrationTarget("Payments", target => target
+    .UseProvider("payments-db")
+    .AddMigrationProvider<PaymentsMigrations>()
+    .Configure(options => options.HistorySchema = "payments_schema"));
+
+var app = services.BuildServiceProvider();
+var targets = app.Services.GetRequiredService<IMigrationTargetEngine>();
+var identityStatus = await targets.GetStatusAsync(new MigrationTarget("Identity"));
+var results = await targets.MigrateTargetsAsync(
+    new MigrationTargetExecutionOptions(
+        TargetNames: ["Identity", "Payments"],
+        ContinueOnFailure: false));
+```
+
+Multiple targets may share one provider instance or use independently named provider instances. Provider registrations do not replace unrelated named or default registrations. A custom provider can be registered as a named provider:
+
+```csharp
+services.AddSchemaStrideDatabaseProvider("custom", new CustomMigrationDatabaseProvider());
+services.AddMigrationTarget("Custom", target => target
+    .UseProvider("custom")
+    .UseRegistry(customRegistry)
+    .UsePhysicalDatabaseIdentity("Custom:cluster-a/database-1"));
+```
+
+The PostgreSQL provider can also resolve a physical identity by querying `inet_server_addr()`, `inet_server_port()` and `current_database()`. Providers that cannot resolve identity fail closed in multi-target operations. Consumers can supply `UsePhysicalDatabaseIdentity(...)` when routing through a provider or external database-routing library. Target names and connection-string text are not physical identities. Multiple configured targets resolving to the same physical database are rejected before migration execution.
+
+External and provider-created connection factories remain supported:
+
+```csharp
+services.AddSchemaStridePostgreSql("routed", (target, cancellationToken) =>
+    ValueTask.FromResult<DbConnection>(
+        new NpgsqlConnection(ResolveConnectionString(target))));
+```
+
+All target operations are available explicitly:
+
+```csharp
+var target = new MigrationTarget("Identity");
+var plan = await targets.PlanAsync(target);
+var execution = await targets.MigrateAsync(target);
+var history = await targets.GetHistoryAsync(target);
+var attempts = await targets.GetExecutionAttemptsAsync(target);
+var recoveryOperations = await targets.GetRecoveryOperationsAsync(target);
+```
+
+Multi-target migration is deterministic and sequential. Target names are ordered ordinally unless an explicit name selection is supplied; explicit selections are normalized and then ordered by target name. Execution stops on the first failure by default and can continue with `ContinueOnFailure: true`. Results contain one independent outcome per target: `Completed`, `Failed`, `Cancelled`, or `Unexecuted`. One target's failure or commit never rolls back another target. Cancellation and timeout policies are owned by each target. Physical database locking remains provider/database-specific and is never serialized globally across unrelated databases.
 
 ## Database providers
 
@@ -284,7 +351,7 @@ Supported sample commands are `modules`, `plan`, `status`, `history`, `attempts`
 - **Insufficient permissions:** the configured role needs schema/table creation and migration-object permissions.
 - **Transactional failure:** inspect `MigrationFailureInfo` and the attempt's phase/SQLSTATE. Use the rollback-specific retry action only when the latest attempt is engine-recorded as `RolledBack`.
 - **Nontransactional failure or unresolved attempt:** investigate partial database effects before any retry; the engine blocks execution.
-- **History layout/configuration:** use the configured shared history schema and do not modify its layout manually.
+- **History layout/configuration:** use the configured target-specific history schema and do not modify its layout manually.
 - **Package upgrade:** preserve all previously issued migration definitions and verify local package feed versions.
 
 ## Development and release
@@ -299,10 +366,12 @@ $env:SCHEMASTRIDE_TEST_POSTGRES = "Host=localhost;Port=5435;Database=schemastrid
 dotnet test tests\SchemaStride.IntegrationTests -c Release
 ```
 
-GitHub Actions runs the Release solution tests against a disposable PostgreSQL 17 service. Create local packages with `dotnet pack` for the five projects and the sample module projects. Versions `1.0.0-rc.1` through `1.0.0-rc.4` were issued previously and remain immutable. This release uses `1.0.0-rc.5`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
+GitHub Actions runs the Release solution tests against a disposable PostgreSQL 17 service. Create local packages with `dotnet pack` for the five runtime projects. Versions `1.0.0-rc.1` through `1.0.0-rc.5` were issued previously and remain immutable. This release uses `1.0.0-rc.6`; never overwrite an issued version. Packages declare MIT licensing and the repository URL `https://github.com/sameeranand2711/SchemaStride`.
+
+Existing `rc.5` consumers can remain on the existing single-target APIs. The default history schema and migration layout remain unchanged; existing applied identities, versions and checksums are preserved. For upgrades, replace package references with `1.0.0-rc.6`, keep existing migration definitions unchanged, and use `MigrationTarget("existing-name")` for the same database. Do not combine independently composed targets that resolve to the same physical database.
 
 ### Current support and deferred capabilities
 
-Implemented: registration snapshots, module/schema ownership metadata, direct/file/embedded SQL loading, programmatic migrations with explicit fingerprints, identity/version checks, deterministic dependency ordering, compatibility capability checks, SHA-256 integrity, readiness-aware previews/status, full-plan execution, shared PostgreSQL history, structured failure diagnostics, explicit audited recovery decisions, per-migration transactional execution, explicit nontransactional execution, bounded advisory locking, basic DI, named target routing through a factory, history/attempt inspection, and the sample console app.
+Implemented: registration snapshots, module/schema ownership metadata, direct/file/embedded SQL loading, programmatic migrations with explicit fingerprints, identity/version checks, deterministic dependency ordering, compatibility capability checks, SHA-256 integrity, readiness-aware previews/status, full-plan execution, PostgreSQL history, structured failure diagnostics, explicit audited recovery decisions, per-migration transactional execution, explicit nontransactional execution, bounded advisory locking, basic and multi-target DI, named provider registration, target-specific registries/options/history routing, physical identity conflict rejection, sequential multi-target operations, history/attempt inspection, and the sample console app.
 
 Not implemented: target-version migration, separate history stores and remapping catalog, baseline API, application-version history metadata, generic-host integration helper, automatic interrupted-attempt recovery, sample module package upgrade demonstration, independently implemented provider runtime verification, cross-database orchestration, downgrade/reverse migration, other production providers, schema drift detection, and provisioning. These are unsupported in this release and are not implied by the public package names.

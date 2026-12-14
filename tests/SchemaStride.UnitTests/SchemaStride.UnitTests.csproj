@@ -11,7 +11,9 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <ProjectReference Include="..\..\src\SchemaStride.Core\SchemaStride.Core.csproj" />
+    <ProjectReference Include="..\..\src\SchemaStride.DependencyInjection\SchemaStride.DependencyInjection.csproj" />
   </ItemGroup>
 
   <ItemGroup>
