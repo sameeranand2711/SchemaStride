@@ -38,32 +38,41 @@ public sealed class MigrationTargetRegistry : IMigrationTargetRegistry
         foreach (var registration in Snapshot())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var identity = registration.PhysicalDatabaseIdentity;
-            if (registration.Provider is IMigrationPhysicalDatabaseIdentityProvider provider)
-            {
-                var resolved = await provider.ResolvePhysicalDatabaseIdentityAsync(registration.Target, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(resolved))
-                {
-                    if (!string.IsNullOrWhiteSpace(identity) &&
-                        !string.Equals(identity, resolved, StringComparison.Ordinal))
-                        throw new InvalidOperationException(
-                            $"Migration target '{registration.Target.Name}' has conflicting explicit and provider-resolved physical database identities.");
-                    identity = resolved;
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(identity))
-            {
-                throw new InvalidOperationException(
-                    $"Physical database identity could not be determined for migration target '{registration.Target.Name}'. " +
-                    "Supply MigrationTargetRegistration.PhysicalDatabaseIdentity or implement IMigrationPhysicalDatabaseIdentityProvider.");
-            }
+            var identity = await ResolvePhysicalDatabaseIdentityAsync(registration, cancellationToken).ConfigureAwait(false);
 
             if (identities.TryGetValue(identity, out var existing))
                 throw new InvalidOperationException(
                     $"Migration targets '{existing.Name}' and '{registration.Target.Name}' resolve to the same physical database.");
             identities.Add(identity, registration.Target);
         }
+    }
+
+    internal static async ValueTask<string> ResolvePhysicalDatabaseIdentityAsync(
+        MigrationTargetRegistration registration,
+        CancellationToken cancellationToken = default)
+    {
+        var identity = registration.PhysicalDatabaseIdentity;
+        if (registration.Provider is IMigrationPhysicalDatabaseIdentityProvider provider)
+        {
+            var resolved = await provider.ResolvePhysicalDatabaseIdentityAsync(registration.Target, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(resolved))
+            {
+                if (!string.IsNullOrWhiteSpace(identity) &&
+                    !string.Equals(identity, resolved, StringComparison.Ordinal))
+                    throw new InvalidOperationException(
+                        $"Migration target '{registration.Target.Name}' has conflicting explicit and provider-resolved physical database identities.");
+                identity = resolved;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            throw new InvalidOperationException(
+                $"Physical database identity could not be determined for migration target '{registration.Target.Name}'. " +
+                "Supply MigrationTargetRegistration.PhysicalDatabaseIdentity or implement IMigrationPhysicalDatabaseIdentityProvider.");
+        }
+
+        return identity;
     }
 }

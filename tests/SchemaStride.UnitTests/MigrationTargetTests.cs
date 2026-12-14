@@ -95,6 +95,97 @@ public sealed class MigrationTargetTests
             results.Single(result => result.Target.Name == "Three").Outcome);
     }
 
+    [Fact]
+    public async Task SelectedOperationsDoNotResolveUnselectedTargets()
+    {
+        var selectedProvider = new UnitTestProvider(identity: "selected-db");
+        var unselectedProvider = new UnitTestProvider(failIdentityResolution: true);
+        var targets = new MigrationTargetRegistry();
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("Selected"), new MigrationRegistry(), selectedProvider, new MigrationOptions()));
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("Unavailable"), new MigrationRegistry(), unselectedProvider, new MigrationOptions()));
+
+        var engine = new MigrationTargetEngine(targets);
+        var results = await engine.MigrateTargetsAsync(
+            new MigrationTargetExecutionOptions(TargetNames: ["Selected"]));
+
+        Assert.Equal(MigrationTargetOperationOutcome.Completed, Assert.Single(results).Outcome);
+        Assert.Equal(0, unselectedProvider.IdentityResolutionCount);
+        Assert.Equal(1, selectedProvider.IdentityResolutionCount);
+    }
+
+    [Fact]
+    public async Task IdentityResolutionFailuresAreTargetSpecificWhenContinuing()
+    {
+        var targets = new MigrationTargetRegistry();
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("A"), new MigrationRegistry(),
+            new UnitTestProvider(identity: "db-a"), new MigrationOptions()));
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("B"), new MigrationRegistry(),
+            new UnitTestProvider(failIdentityResolution: true), new MigrationOptions()));
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("C"), new MigrationRegistry(),
+            new UnitTestProvider(identity: "db-c"), new MigrationOptions()));
+
+        var engine = new MigrationTargetEngine(targets);
+        var results = await engine.MigrateTargetsAsync(
+            new MigrationTargetExecutionOptions(ContinueOnFailure: true));
+
+        Assert.Equal(MigrationTargetOperationOutcome.Completed,
+            results.Single(result => result.Target.Name == "A").Outcome);
+        var failed = results.Single(result => result.Target.Name == "B");
+        Assert.Equal(MigrationTargetOperationOutcome.Failed, failed.Outcome);
+        Assert.Contains("identity validation failed", failed.Execution.Failure, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(MigrationTargetOperationOutcome.Completed,
+            results.Single(result => result.Target.Name == "C").Outcome);
+    }
+
+    [Fact]
+    public async Task CancellationFailureInfoMapsToCancelledAndPreservesAppliedMigrations()
+    {
+        var registry = new MigrationRegistry();
+        var moduleId = "Cancellation";
+        registry.Register(new MigrationModule(moduleId,
+        [
+            new MigrationDefinition(
+                new MigrationIdentity(moduleId, "Completed"),
+                1,
+                "Complete before cancellation",
+                "",
+                kind: MigrationKind.Programmatic,
+                executionMode: MigrationExecutionMode.NonTransactional,
+                executableFingerprint: "completed:v1",
+                programmaticMigration: _ => ValueTask.CompletedTask),
+            new MigrationDefinition(
+                new MigrationIdentity(moduleId, "Cancelled"),
+                2,
+                "Cancel this migration",
+                "",
+                kind: MigrationKind.Programmatic,
+                executionMode: MigrationExecutionMode.NonTransactional,
+                executableFingerprint: "cancelled:v1",
+                programmaticMigration: _ => ValueTask.FromException(new OperationCanceledException()))
+        ]));
+        var targets = new MigrationTargetRegistry();
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("A"), registry, new UnitTestProvider(), new MigrationOptions(), "db-a"));
+        targets.Register(new MigrationTargetRegistration(
+            new MigrationTarget("B"), new MigrationRegistry(), new UnitTestProvider(), new MigrationOptions(), "db-b"));
+
+        var engine = new MigrationTargetEngine(targets);
+        var results = await engine.MigrateTargetsAsync();
+
+        var cancelled = results.Single(result => result.Target.Name == "A");
+        Assert.Equal(MigrationTargetOperationOutcome.Cancelled, cancelled.Outcome);
+        Assert.Equal(new MigrationIdentity(moduleId, "Completed"), Assert.Single(cancelled.Execution.Applied));
+        Assert.True(cancelled.Execution.RequiresRecovery);
+        Assert.Equal(nameof(OperationCanceledException), cancelled.Execution.FailureInfo?.ExceptionType);
+        Assert.Equal(MigrationTargetOperationOutcome.Unexecuted,
+            results.Single(result => result.Target.Name == "B").Outcome);
+    }
+
     private static MigrationTargetRegistration Target(string name, string identity) =>
         new(new MigrationTarget(name), new MigrationRegistry(), new UnitTestProvider(), new MigrationOptions(), identity);
 
@@ -107,14 +198,36 @@ public sealed class MigrationTargetTests
             Array.AsReadOnly(new[] { new MigrationModule(module, [Sql(module, "Create", 1)]) });
     }
 
-    private sealed class UnitTestProvider : IMigrationDatabaseProvider
+    private sealed class UnitTestProvider : IMigrationDatabaseProvider, IMigrationPhysicalDatabaseIdentityProvider
     {
         private readonly bool _fail;
+        private readonly string? _identity;
+        private readonly bool _failIdentityResolution;
 
-        public UnitTestProvider(bool fail = false) => _fail = fail;
+        public UnitTestProvider(
+            bool fail = false,
+            string? identity = null,
+            bool failIdentityResolution = false)
+        {
+            _fail = fail;
+            _identity = identity;
+            _failIdentityResolution = failIdentityResolution;
+        }
+
+        public int IdentityResolutionCount { get; private set; }
 
         public DatabaseProviderCapabilities Capabilities { get; } =
             new("UnitTest", []);
+
+        public ValueTask<string?> ResolvePhysicalDatabaseIdentityAsync(
+            MigrationTarget target,
+            CancellationToken cancellationToken = default)
+        {
+            IdentityResolutionCount++;
+            if (_failIdentityResolution)
+                throw new InvalidOperationException("Simulated unavailable target.");
+            return ValueTask.FromResult(_identity);
+        }
 
         public async ValueTask<IMigrationDatabaseSession> OpenSessionAsync(
             MigrationTarget target,

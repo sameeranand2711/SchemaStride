@@ -27,9 +27,10 @@ Existing single-target registration and direct engine construction are unchanged
 
 ## Verification
 
-- Unit tests: 9 passed, 0 failed.
+- Unit tests: 12 passed, 0 failed, including regression cases for target-scoped identity resolution and cancellation outcome mapping.
 - PostgreSQL integration tests: 10 passed, 0 failed using PostgreSQL 17.12 in a disposable Docker container.
 - Actual integration demonstrated two separate disposable databases, target-specific registries/history, correct table routing and conflict rejection.
+- PR review follow-up isolates identity-resolution failures per target, avoids contacting unselected targets, and maps execution-phase cancellation to `Cancelled` while retaining applied migrations and recovery details.
 - Clean Release solution build succeeded with 0 warnings and 0 errors.
 - Independent NuGet consumer project restored and ran against local `SchemaStride 1.0.0-rc.6` packages; both named-target DI registration and direct `MigrationEngine` construction compiled.
 

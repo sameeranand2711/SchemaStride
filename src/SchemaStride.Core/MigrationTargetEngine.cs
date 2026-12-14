@@ -47,9 +47,8 @@ public sealed class MigrationTargetEngine : IMigrationTargetEngine
         CancellationToken cancellationToken = default)
     {
         options ??= new MigrationTargetExecutionOptions();
-        await _registry.ValidatePhysicalDatabasesAsync(cancellationToken).ConfigureAwait(false);
-
-        var registrations = _registry.Snapshot();
+        var allRegistrations = _registry.Snapshot();
+        var registrations = allRegistrations;
         if (options.TargetNames is not null)
         {
             var names = options.TargetNames.ToArray();
@@ -71,104 +70,137 @@ public sealed class MigrationTargetEngine : IMigrationTargetEngine
                 .ToArray());
         }
 
-        var results = new List<MigrationTargetExecutionResult>();
+        var identityFailures = new Dictionary<string, string>(StringComparer.Ordinal);
+        var resolvedIdentities = new Dictionary<string, string>(StringComparer.Ordinal);
+        var explicitIdentityTargets = allRegistrations
+            .Where(registration => !string.IsNullOrWhiteSpace(registration.PhysicalDatabaseIdentity))
+            .GroupBy(registration => registration.PhysicalDatabaseIdentity!, StringComparer.Ordinal);
+        foreach (var conflicting in explicitIdentityTargets.Where(group => group.Count() > 1))
+        {
+            foreach (var registration in conflicting)
+                identityFailures[registration.Target.Name] =
+                    "Another registered target has the same explicitly configured physical database identity.";
+        }
+
         foreach (var registration in registrations)
         {
+            if (identityFailures.ContainsKey(registration.Target.Name))
+                continue;
+            try
+            {
+                var identity = await MigrationTargetRegistry.ResolvePhysicalDatabaseIdentityAsync(
+                    registration,
+                    cancellationToken).ConfigureAwait(false);
+                var explicitConflict = allRegistrations.FirstOrDefault(other =>
+                    other.Target.Name != registration.Target.Name &&
+                    string.Equals(other.PhysicalDatabaseIdentity, identity, StringComparison.Ordinal));
+                if (explicitConflict is not null)
+                {
+                    identityFailures[registration.Target.Name] =
+                        $"Physical database identity conflicts with registered target '{explicitConflict.Target.Name}'.";
+                    identityFailures[explicitConflict.Target.Name] =
+                        $"Physical database identity conflicts with registered target '{registration.Target.Name}'.";
+                    continue;
+                }
+                resolvedIdentities.Add(registration.Target.Name, identity);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                identityFailures[registration.Target.Name] = "Operation was cancelled.";
+                break;
+            }
+            catch (Exception exception)
+            {
+                identityFailures[registration.Target.Name] =
+                    $"Physical database identity validation failed ({exception.GetType().Name}).";
+            }
+        }
+
+        foreach (var conflicting in resolvedIdentities
+                     .GroupBy(pair => pair.Value, StringComparer.Ordinal)
+                     .Where(group => group.Count() > 1))
+        {
+            var names = conflicting.Select(pair => pair.Key).Order(StringComparer.Ordinal).ToArray();
+            foreach (var name in names)
+                identityFailures[name] =
+                    $"Physical database identity conflicts with registered target(s): {string.Join(", ", names.Where(other => other != name))}.";
+        }
+
+        var results = new List<MigrationTargetExecutionResult>();
+        for (var index = 0; index < registrations.Count; index++)
+        {
+            var registration = registrations[index];
+            if (identityFailures.TryGetValue(registration.Target.Name, out var identityFailure))
+            {
+                results.Add(CreateResult(
+                    registration.Target,
+                    identityFailure,
+                    MigrationTargetOperationOutcome.Failed));
+                if (!options.ContinueOnFailure)
+                {
+                    AddUnexecuted(results, registrations.Skip(index + 1));
+                    break;
+                }
+                continue;
+            }
+
             if (cancellationToken.IsCancellationRequested)
             {
-                results.Add(new MigrationTargetExecutionResult(
+                results.Add(CreateResult(
                     registration.Target,
-                    new MigrationExecutionResult(
-                        registration.Target,
-                        Array.Empty<MigrationIdentity>(),
-                        null,
-                        "Operation was cancelled.",
-                        false),
+                    "Operation was cancelled.",
                     MigrationTargetOperationOutcome.Cancelled));
-                if (!options.ContinueOnFailure)
-                    break;
-                continue;
+                AddUnexecuted(results, registrations.Skip(index + 1));
+                break;
             }
 
             try
             {
                 var engine = CreateEngine(registration);
                 var result = await engine.MigrateAsync(registration.Target, cancellationToken).ConfigureAwait(false);
+                var outcome = result.Succeeded
+                    ? MigrationTargetOperationOutcome.Completed
+                    : IsCancellationFailure(result)
+                        ? MigrationTargetOperationOutcome.Cancelled
+                        : MigrationTargetOperationOutcome.Failed;
                 results.Add(new MigrationTargetExecutionResult(
                     registration.Target,
                     result,
-                    result.Succeeded
-                        ? MigrationTargetOperationOutcome.Completed
-                        : MigrationTargetOperationOutcome.Failed));
-                if (!result.Succeeded && !options.ContinueOnFailure)
+                    outcome));
+                if (outcome == MigrationTargetOperationOutcome.Cancelled)
+                {
+                    AddUnexecuted(results, registrations.Skip(index + 1));
                     break;
+                }
+                if (outcome == MigrationTargetOperationOutcome.Failed && !options.ContinueOnFailure)
+                {
+                    AddUnexecuted(results, registrations.Skip(index + 1));
+                    break;
+                }
             }
             catch (OperationCanceledException)
             {
-                results.Add(new MigrationTargetExecutionResult(
+                results.Add(CreateResult(
                     registration.Target,
-                    new MigrationExecutionResult(
-                        registration.Target,
-                        Array.Empty<MigrationIdentity>(),
-                        null,
-                        "Operation was cancelled.",
-                        false),
+                    "Operation was cancelled.",
                     MigrationTargetOperationOutcome.Cancelled));
+                AddUnexecuted(results, registrations.Skip(index + 1));
                 break;
             }
             catch (Exception exception)
             {
-                var failure = new MigrationExecutionResult(
+                results.Add(CreateResult(
                     registration.Target,
-                    Array.Empty<MigrationIdentity>(),
-                    null,
                     $"Migration target execution failed ({exception.GetType().Name}).",
-                    false);
-                results.Add(new MigrationTargetExecutionResult(
-                    registration.Target,
-                    failure,
                     MigrationTargetOperationOutcome.Failed));
                 if (!options.ContinueOnFailure)
+                {
+                    AddUnexecuted(results, registrations.Skip(index + 1));
                     break;
+                }
             }
         }
 
-        if (options.TargetNames is not null)
-        {
-            var selected = registrations.Select(registration => registration.Target.Name).ToHashSet(StringComparer.Ordinal);
-            foreach (var remaining in _registry.Snapshot()
-                         .Where(registration => selected.Contains(registration.Target.Name))
-                         .Where(registration => results.All(result =>
-                             result.Target.Name != registration.Target.Name)))
-            {
-                results.Add(new MigrationTargetExecutionResult(
-                    remaining.Target,
-                    new MigrationExecutionResult(
-                        remaining.Target,
-                        Array.Empty<MigrationIdentity>(),
-                        null,
-                        "Target was not executed because a prior target stopped the operation.",
-                        false),
-                    MigrationTargetOperationOutcome.Unexecuted));
-            }
-        }
-        else
-        {
-            foreach (var remaining in _registry.Snapshot()
-                         .Where(registration => results.All(result =>
-                             result.Target.Name != registration.Target.Name)))
-            {
-                results.Add(new MigrationTargetExecutionResult(
-                    remaining.Target,
-                    new MigrationExecutionResult(
-                        remaining.Target,
-                        Array.Empty<MigrationIdentity>(),
-                        null,
-                        "Target was not executed because a prior target stopped the operation.",
-                        false),
-                    MigrationTargetOperationOutcome.Unexecuted));
-            }
-        }
         return Array.AsReadOnly(results.ToArray());
     }
 
@@ -178,10 +210,47 @@ public sealed class MigrationTargetEngine : IMigrationTargetEngine
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(target);
-        await _registry.ValidatePhysicalDatabasesAsync(cancellationToken).ConfigureAwait(false);
         if (!_registry.TryGet(target.Name, out var registration) || registration is null)
             throw new ArgumentException($"Unknown migration target '{target.Name}'.", nameof(target));
+        var allRegistrations = _registry.Snapshot();
+        var identity = await MigrationTargetRegistry.ResolvePhysicalDatabaseIdentityAsync(
+            registration,
+            cancellationToken).ConfigureAwait(false);
+        var conflict = allRegistrations.FirstOrDefault(other =>
+            other.Target.Name != target.Name &&
+            string.Equals(other.PhysicalDatabaseIdentity, identity, StringComparison.Ordinal));
+        if (conflict is not null)
+            throw new InvalidOperationException(
+                $"Migration target '{target.Name}' resolves to the same physical database as registered target '{conflict.Target.Name}'.");
         return await operation(CreateEngine(registration)).ConfigureAwait(false);
+    }
+
+    private static bool IsCancellationFailure(MigrationExecutionResult result) =>
+        result.FailureInfo?.ExceptionType is nameof(OperationCanceledException) or nameof(TaskCanceledException);
+
+    private static MigrationTargetExecutionResult CreateResult(
+        MigrationTarget target,
+        string failure,
+        MigrationTargetOperationOutcome outcome) =>
+        new(
+            target,
+            new MigrationExecutionResult(
+                target,
+                Array.Empty<MigrationIdentity>(),
+                null,
+                failure,
+                false),
+            outcome);
+
+    private static void AddUnexecuted(
+        ICollection<MigrationTargetExecutionResult> results,
+        IEnumerable<MigrationTargetRegistration> registrations)
+    {
+        foreach (var registration in registrations)
+            results.Add(CreateResult(
+                registration.Target,
+                "Target was not executed because the operation stopped before reaching it.",
+                MigrationTargetOperationOutcome.Unexecuted));
     }
 
     private MigrationEngine CreateEngine(MigrationTargetRegistration registration)
